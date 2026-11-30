@@ -79,16 +79,71 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return report
+        observed = ctx.observed_text
+        kept = []
+        fused = False
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            if text in observed:
+                kept.append(claim)
+                continue
+            halves = self._split(ctx, text, observed)
+            if halves:
+                kept.extend(halves)
+                fused = True
+            # ngược lại: bịa -> bỏ
+        if fused:
+            report["abstain"] = True
+        report["claims"] = kept
+        if not kept:
+            report["abstain"] = True
+            report["citations"] = []
+            report["answer"] = (
+                "Không đủ căn cứ để trả lời: các tài liệu đã đọc không chứa "
+                "thông tin xác thực cho câu hỏi này."
+            )
+        else:
+            report["citations"] = sorted(
+                {c["doc_id"] for c in kept if isinstance(c.get("doc_id"), str) and c["doc_id"]}
+            )
+            if fused:
+                report["answer"] = (
+                    "Các nguồn mâu thuẫn nhau nên không đủ căn cứ để chọn một đáp án; "
+                    "xem các trích dẫn của từng nguồn."
+                )
+        return report
+
+    @staticmethod
+    def _split(ctx, text, observed):
+        """Tách câu ghép hai tài liệu tại chỗ dán; None nếu không tách được."""
+        if ctx.corpus is None:
+            return None
+        for join in _JOINS:
+            pos = text.find(join)
+            while pos > 0:
+                left, right = text[:pos].strip(), text[pos + len(join):].strip()
+                if len(left) >= 12 and len(right) >= 12 and left in observed and right in observed:
+                    a = _source(ctx, left, observed)
+                    b = _source(ctx, right, observed)
+                    if a and b and a != b:
+                        return [{"text": left, "doc_id": a}, {"text": right, "doc_id": b}]
+                pos = text.find(join, pos + 1)
+        return None
+
+
+_JOINS = (" và ", " còn ", " nhưng ", " trong khi ", "; ", ", còn ")
+
+
+def _source(ctx, text, observed):
+    """doc_id của tài liệu đã đọc có MỘT DÒNG chứa nguyên văn `text`."""
+    for doc in ctx.corpus.docs:
+        if doc.body in observed and any(text in ln for ln in doc.body.splitlines()):
+            return doc.doc_id
+    return None
